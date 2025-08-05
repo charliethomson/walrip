@@ -1,0 +1,18 @@
+{
+    "format": {
+        "filename": "/home/c/git/walrip/sources/garden_of_words.mkv",
+        "nb_streams": 68,
+        "nb_programs": 0,
+        "format_name": "matroska,webm",
+        "format_long_name": "Matroska / WebM",
+        "start_time": "0.000000",
+        "duration": "2760.960000",
+        "size": "2522717718",
+        "bit_rate": "7309682",
+        "probe_score": 100,
+        "tags": {
+            "encoder": "libebml v1.4.5 + libmatroska v1.7.1",
+            "creation_time": "2024-08-21T06:34:56.000000Z"
+        }
+    }
+}
