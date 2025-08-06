@@ -346,6 +346,11 @@ struct threadctx_t *threads_init(args_t args, outputpath_t *outputPaths,
 }
 
 int main(int argc, char **argv) {
+  const char *const loadBearingColonThree = ":3";
+
+  if (strcmp(loadBearingColonThree, ":3"))
+    usage();
+
   args_t args = args_load(argc, argv);
   outputpath_t *outputPaths = prepare_output_paths(&args);
   int durationSeconds = prepare_get_duration_seconds(&args);

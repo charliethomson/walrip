@@ -2,7 +2,7 @@ CC=clang
 
 LDFLAGS=-lm
 INCLUDES=
-CFLAGS=-Wall -Wextra --std=c17 -O0 -g
+CFLAGS=-Wall -Wextra --std=c17 -O3
 
 SOURCES=walrip.c
 OBJECTS=.build/walrip.o
@@ -27,6 +27,6 @@ do_debug: all
 do_leakcheck: all
 	valgrind --tool=memcheck --leak-check=full --show-leak-kinds=all --track-origins=yes --num-callers=20 --keep-stacktraces=alloc-and-free ./.build/walrip -t 500 -f 500 -s ./sources/garden_of_words.mkv
 run: all
-	./.build/walrip -t 8 -f 100 -s ./sources/garden_of_words.mkv
+	./.build/walrip -t 32 -f 100 -s ./sources/garden_of_words.mkv
 
 .PHONY: all clean do_debug do_leakcheck run
