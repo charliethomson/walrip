@@ -2,9 +2,11 @@
 #include "da.h"
 #include "json.h"
 #include <asm-generic/errno-base.h>
+#include <errno.h>
 #include <libgen.h>
 #include <linux/limits.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -17,16 +19,56 @@
 
 #include <semaphore.h>
 
+typedef enum {
+  ENON = 0,
+
+  EUSE = 1,
+  ESEM = 2,
+  ESYS = 3,
+  EARG = 4,
+} e_walrip_t;
+
+void err_exit(e_walrip_t err, const char *const fmt, ...) {
+
+  char msg[4096];
+
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(msg, 4096, fmt, args);
+  va_end(args);
+
+  char *emsg = NULL;
+  switch (err) {
+  case ENON:
+  default:
+    emsg = "Unknown Error";
+  }
+  assert(emsg != NULL && "emsg == NULL");
+
+  if (errno) {
+    fprintf(stderr, "[!] FATAL ERROR\n[!] %s: %s [errno=%d][strerrno=%s]\n\n",
+            emsg, msg, errno, strerror(errno));
+  } else {
+    fprintf(stderr, "[!] FATAL ERROR\n[!] %s: %s\n\n", emsg, msg);
+  }
+
+  exit(err);
+}
+
 void usage() {
   fprintf(stderr, "Usage: walrip [options]\n");
   fprintf(stderr, "Options:\n");
   fprintf(stderr, "\t-t, --threads <INT>\t\tSet the number of concurrent "
                   "processes to use\n");
   fprintf(stderr,
+          "\t-f, --frames <INT>\t\tSet the number of frames to output\n");
+  fprintf(stderr,
           "\t-s, --source <STR>\t\tPath to the video file to rip from\n");
-  fprintf(stderr, "\t-v, --verbose\t\t\t[switch] Enable verbose logging\n");
+  fprintf(
+      stderr,
+      "\t-o, --output <STR>\t\tPath to the directory to put the images in\n");
 
-  exit(-1);
+  exit(EUSE);
 }
 
 typedef char outputpath_t[PATH_MAX];
@@ -46,21 +88,20 @@ args_t args_load(int argc, char **argv) {
       .output = malloc(sizeof(char) * PATH_MAX),
       .threadCount = 16,
       .frameCount = 100,
-      .verbose = false,
   };
 
   strcpy(args.output, "./outputs");
 
   for (int i = 1; i < argc; i++) {
-    if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose"))
-      args.verbose = true;
-    else if (!strcmp(argv[i], "-s") || !strcmp(argv[i], "--source")) {
+    if (!strcmp(argv[i], "-s") || !strcmp(argv[i], "--source")) {
       if (i + 1 < argc)
         i++;
       else
         usage();
 
-      realpath(argv[i], args.source);
+      if (realpath(argv[i], args.source) == NULL) {
+        err_exit(EARG, "Failed to resolve source path");
+      }
     } else if (!strcmp(argv[i], "-o") || !strcmp(argv[i], "--output")) {
       if (i + 1 < argc)
         i++;
@@ -68,7 +109,6 @@ args_t args_load(int argc, char **argv) {
         usage();
 
       args.output = argv[i];
-
     } else if (!strcmp(argv[i], "-t") || !strcmp(argv[i], "--threads")) {
       if (i + 1 < argc)
         i++;
@@ -85,6 +125,8 @@ args_t args_load(int argc, char **argv) {
       args.frameCount = atoi(argv[i]);
       if (args.frameCount <= 0)
         usage();
+    } else {
+      usage();
     }
   }
 
@@ -93,11 +135,13 @@ args_t args_load(int argc, char **argv) {
 
   if (access(args.output, F_OK) != 0) {
     if (mkdir(args.output, 0700) < 0) {
-      exit(16);
+      err_exit(ESYS, "Failed to create output directory!");
     }
   }
 
-  realpath(args.output, args.output);
+  if (realpath(args.output, args.output) == NULL) {
+    err_exit(EARG, "Failed to resolve output path");
+  }
 
   return args;
 }
@@ -111,14 +155,9 @@ static sem_t sem;
 outputpath_t *prepare_output_paths(args_t *args) {
   outputpath_t *outputPaths = malloc(sizeof(outputpath_t) * args->frameCount);
 
-  char outputRoot[PATH_MAX];
-  realpath(args->output, outputRoot);
   char *sourceName_ = basename(args->source);
   char *sourceName = malloc(sizeof(char) * strlen(sourceName_) + 1);
   strcpy(sourceName, sourceName_);
-
-  if (!sourceName)
-    exit(15);
 
   // remove anything after the last `.`
   for (int i = strlen(sourceName); i > 0; i--) {
@@ -129,8 +168,8 @@ outputpath_t *prepare_output_paths(args_t *args) {
   }
 
   for (int i = 0; i < args->frameCount; i++) {
-    snprintf(outputPaths[i], PATH_MAX, "%s/%s_%05d.png", outputRoot, sourceName,
-             i);
+    snprintf(outputPaths[i], PATH_MAX, "%s/%s_%05d.png", args->output,
+             sourceName, i);
   }
 
   free(sourceName);
@@ -181,7 +220,7 @@ int prepare_get_duration_seconds(args_t *args) {
   da_free(command);
 
   if (fp == NULL) {
-    exit(18);
+    err_exit(ESYS, "Failed to spawn ffprobe subprocess");
   }
   string_t ffprobe_stdout = {0};
   char line[1024];
@@ -191,32 +230,30 @@ int prepare_get_duration_seconds(args_t *args) {
 
   if (ferror(fp)) {
     pclose(fp);
-    exit(19);
+    err_exit(ESYS, "Error running ffprobe subprocess");
   }
 
   pclose(fp);
 
+  // from here
   json_value_t *root = json_parse(ffprobe_stdout.items, ffprobe_stdout.count);
   assert(root->type == json_type_object);
   struct json_object_s *rootObject = ((struct json_object_s *)root->payload);
-
   struct json_object_element_s *formatElement =
       getElement(rootObject, "format");
   assert(formatElement->value->type == json_type_object);
   struct json_object_s *format =
       ((struct json_object_s *)formatElement->value->payload);
-
   struct json_object_element_s *durationElement =
       getElement(format, "duration");
   assert(durationElement->value->type == json_type_string);
-
   json_string_t *durationString =
       (json_string_t *)durationElement->value->payload;
+  // to here
+  // is just `jq .format.duration`
 
   double durationFloat = atof(durationString->string);
-
   int durationInt = (int)round(durationFloat);
-
   free(root);
   da_free(ffprobe_stdout);
 
@@ -230,13 +267,13 @@ typedef struct threadargs_t {
   char *sourcePath;
 } threadargs_t;
 
-atomic_int COMPLETED_THREADS;
+atomic_int COMPLETED_FRAMES;
 
 static void *thread(void *_a0) {
   threadargs_t args = *(threadargs_t *)_a0;
 
   if (sem_wait(&sem) == -1) {
-    exit(10);
+    err_exit(ESEM, "Error waiting for semaphore");
   }
 
   commandbuffer_t command = {0};
@@ -254,58 +291,71 @@ static void *thread(void *_a0) {
   sb_append_s(&command, (char *)args.outputPath);
 
   FILE *fp = popen(command.items, "r");
-  COMPLETED_THREADS++;
+  if (!fp) {
+    err_exit(ESYS, "Error spawning ffmpeg subprocess");
+  }
+
+  if (ferror(fp)) {
+    pclose(fp);
+    err_exit(ESYS, "Error running ffmpeg subprocess");
+  }
 
   pclose(fp);
   da_free(command);
 
   if (sem_post(&sem) == -1) {
-    exit(11);
+    err_exit(ESEM, "Error releasing semaphore");
   }
+  COMPLETED_FRAMES++;
 
   return NULL;
 }
 
-int main(int argc, char **argv) {
-  args_t args = args_load(argc, argv);
+struct threadctx_t {
+  bool finished;
+  pthread_t thread;
+  threadargs_t args;
+};
 
-  fprintf(stderr, "Running with configuration:\n");
-  fprintf(stderr, "\tverbose: %d\n", args.verbose);
-  fprintf(stderr, "\toutput: %s\n", args.output);
-  fprintf(stderr, "\tsource: %s\n", args.source);
-  fprintf(stderr, "\tthreadCount: %d\n", args.threadCount);
-  fprintf(stderr, "\tframeCount: %d\n", args.frameCount);
+struct threadctx_t *threads_init(args_t args, outputpath_t *outputPaths,
+                                 int stepSize) {
 
-  struct threadctx_t {
-    bool finished;
-    pthread_t thread;
-    threadargs_t args;
-  };
   struct threadctx_t *threads =
-      malloc(sizeof(struct threadctx_t) * args.frameCount);
-  outputpath_t *outputPaths = prepare_output_paths(&args);
-
-  int durationSeconds = prepare_get_duration_seconds(&args);
-
-  int stepSize = durationSeconds / args.frameCount;
-
-  if (sem_init(&sem, 0, args.threadCount) == -1) {
-    exit(12);
-  }
+      malloc(sizeof(struct threadctx_t[args.frameCount]));
 
   for (int i = 0; i < args.frameCount; i++) {
-    threads[i].args = (threadargs_t){
-        .idx = i,
-        .offset = i * stepSize,
-        .outputPath = &outputPaths[i],
-        .sourcePath = args.source,
+    threads[i] = (struct threadctx_t){
+        .finished = false,
+        .args =
+            {
+                .idx = i,
+                .offset = i * stepSize,
+                .outputPath = &outputPaths[i],
+                .sourcePath = args.source,
+            },
+        .thread = -1,
     };
 
     if (pthread_create(&threads[i].thread, NULL, thread,
                        (void *)&threads[i].args) != 0) {
-      exit(13);
+      err_exit(ESYS, "Error spawning thread");
     }
   }
+
+  return threads;
+}
+
+int main(int argc, char **argv) {
+  args_t args = args_load(argc, argv);
+  outputpath_t *outputPaths = prepare_output_paths(&args);
+  int durationSeconds = prepare_get_duration_seconds(&args);
+  int stepSize = durationSeconds / args.frameCount;
+
+  if (sem_init(&sem, 0, args.threadCount) == -1) {
+    err_exit(ESEM, "Failed to initialize semaphore");
+  }
+
+  struct threadctx_t *threads = threads_init(args, outputPaths, stepSize);
 
   // TODO: make this polling
   int leases;
@@ -317,19 +367,15 @@ int main(int argc, char **argv) {
       int joinResult = pthread_tryjoin_np(threads[i].thread, NULL);
       if (joinResult == EBUSY) {
       } else if (joinResult != 0) {
-        exit(14);
+        err_exit(ESYS, "Error joining thread");
       } else {
         threads[i].finished = true;
-        fprintf(stderr, "[rx][%d]\n", i);
       }
     }
     sem_getvalue(&sem, &leases);
-  } while (leases < args.threadCount);
 
-  int wait;
-  do {
-    wait = sem_wait(&sem);
-  } while (wait == EAGAIN);
+    fprintf(stderr, "[%d / %d]\r", COMPLETED_FRAMES, args.frameCount);
+  } while (leases < args.threadCount);
 
   free(threads);
   free(outputPaths);
