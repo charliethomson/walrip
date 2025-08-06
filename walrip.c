@@ -1,10 +1,11 @@
 #define _GNU_SOURCE
 #include "da.h"
 #include "json.h"
-#include <errno.h>
+#include <asm-generic/errno-base.h>
 #include <libgen.h>
 #include <linux/limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,7 @@ args_t args_load(int argc, char **argv) {
       .source = malloc(sizeof(char) * PATH_MAX),
       .output = malloc(sizeof(char) * PATH_MAX),
       .threadCount = 16,
+      .frameCount = 100,
       .verbose = false,
   };
 
@@ -80,8 +82,8 @@ args_t args_load(int argc, char **argv) {
         i++;
       else
         usage();
-      args.threadCount = atoi(argv[i]);
-      if (args.threadCount <= 0)
+      args.frameCount = atoi(argv[i]);
+      if (args.frameCount <= 0)
         usage();
     }
   }
@@ -106,31 +108,8 @@ void args_free(args_t args) {
 
 static sem_t sem;
 
-typedef struct threadargs_t {
-  int idx;
-  int offset;
-  outputpath_t *outputPath;
-} threadargs_t;
-
-static void *thread(void *_a0) {
-  threadargs_t args = *(threadargs_t *)_a0;
-
-  fprintf(stdout, "Thread #%03d waiting\n", args.idx);
-  if (sem_wait(&sem) == -1) {
-    exit(10);
-  }
-  fprintf(stdout, "Thread #%03d working\n", args.idx);
-
-  if (sem_post(&sem) == -1) {
-    exit(11);
-  }
-  fprintf(stdout, "Thread #%03d released\n", args.idx);
-
-  return NULL;
-}
-
 outputpath_t *prepare_output_paths(args_t *args) {
-  outputpath_t *outputPaths = malloc(sizeof(outputpath_t) * args->threadCount);
+  outputpath_t *outputPaths = malloc(sizeof(outputpath_t) * args->frameCount);
 
   char outputRoot[PATH_MAX];
   realpath(args->output, outputRoot);
@@ -149,8 +128,8 @@ outputpath_t *prepare_output_paths(args_t *args) {
     }
   }
 
-  for (int i = 0; i < args->threadCount; i++) {
-    snprintf(outputPaths[i], PATH_MAX, "%s/%s_%d.png", outputRoot, sourceName,
+  for (int i = 0; i < args->frameCount; i++) {
+    snprintf(outputPaths[i], PATH_MAX, "%s/%s_%05d.png", outputRoot, sourceName,
              i);
   }
 
@@ -244,6 +223,49 @@ int prepare_get_duration_seconds(args_t *args) {
   return durationInt;
 }
 
+typedef struct threadargs_t {
+  int idx;
+  int offset;
+  outputpath_t *outputPath;
+  char *sourcePath;
+} threadargs_t;
+
+atomic_int COMPLETED_THREADS;
+
+static void *thread(void *_a0) {
+  threadargs_t args = *(threadargs_t *)_a0;
+
+  if (sem_wait(&sem) == -1) {
+    exit(10);
+  }
+
+  commandbuffer_t command = {0};
+  sb_append_s(&command, "ffmpeg");
+  sb_append_s(&command, "-loglevel error");
+  sb_append_s(&command, "-accurate_seek");
+  sb_append_s(&command, "-ss");
+  char offsetString[64];
+  snprintf(offsetString, 64, "%d", args.offset);
+  sb_append_s(&command, offsetString);
+  sb_append_s(&command, "-i");
+  sb_append_s(&command, args.sourcePath);
+  sb_append_s(&command, "-frames:v 1");
+  sb_append_s(&command, "-y");
+  sb_append_s(&command, (char *)args.outputPath);
+
+  FILE *fp = popen(command.items, "r");
+  COMPLETED_THREADS++;
+
+  pclose(fp);
+  da_free(command);
+
+  if (sem_post(&sem) == -1) {
+    exit(11);
+  }
+
+  return NULL;
+}
+
 int main(int argc, char **argv) {
   args_t args = args_load(argc, argv);
 
@@ -254,31 +276,60 @@ int main(int argc, char **argv) {
   fprintf(stderr, "\tthreadCount: %d\n", args.threadCount);
   fprintf(stderr, "\tframeCount: %d\n", args.frameCount);
 
-  pthread_t *threads = malloc(sizeof(pthread_t *) * args.threadCount);
+  struct threadctx_t {
+    bool finished;
+    pthread_t thread;
+    threadargs_t args;
+  };
+  struct threadctx_t *threads =
+      malloc(sizeof(struct threadctx_t) * args.frameCount);
   outputpath_t *outputPaths = prepare_output_paths(&args);
 
   int durationSeconds = prepare_get_duration_seconds(&args);
 
-  if (sem_init(&sem, 0, 8) == -1) {
+  int stepSize = durationSeconds / args.frameCount;
+
+  if (sem_init(&sem, 0, args.threadCount) == -1) {
     exit(12);
   }
 
-  for (int i = 0; i < args.threadCount; i++) {
-    threadargs_t args = {
+  for (int i = 0; i < args.frameCount; i++) {
+    threads[i].args = (threadargs_t){
         .idx = i,
+        .offset = i * stepSize,
         .outputPath = &outputPaths[i],
+        .sourcePath = args.source,
     };
 
-    if (pthread_create(&threads[i], NULL, thread, (threadargs_t *)&args) != 0) {
+    if (pthread_create(&threads[i].thread, NULL, thread,
+                       (void *)&threads[i].args) != 0) {
       exit(13);
     }
   }
 
-  for (int i = 0; i < args.threadCount; i++) {
-    if (pthread_join(threads[i], NULL) != 0) {
-      exit(14);
+  // TODO: make this polling
+  int leases;
+  do {
+    for (int i = 0; i < args.frameCount; i++) {
+      if (threads[i].finished)
+        continue;
+
+      int joinResult = pthread_tryjoin_np(threads[i].thread, NULL);
+      if (joinResult == EBUSY) {
+      } else if (joinResult != 0) {
+        exit(14);
+      } else {
+        threads[i].finished = true;
+        fprintf(stderr, "[rx][%d]\n", i);
+      }
     }
-  }
+    sem_getvalue(&sem, &leases);
+  } while (leases < args.threadCount);
+
+  int wait;
+  do {
+    wait = sem_wait(&sem);
+  } while (wait == EAGAIN);
 
   free(threads);
   free(outputPaths);
